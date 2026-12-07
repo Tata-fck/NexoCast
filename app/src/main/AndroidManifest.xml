@@ -22,14 +22,25 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
 
+        <!-- Trampolín: EMUI abre la actividad LAUNCHER de com.aspiro.tidal al tocar la
+             cápsula Live View; esta actividad invisible redirige al reproductor real. -->
         <activity
-            android:name="com.huawei.music.MainActivity"
-            android:exported="true">
+            android:name="com.huawei.music.PlayerLauncherActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Ajustes en su propia tarea para que no tapen al trampolín. -->
+        <activity
+            android:name="com.huawei.music.MainActivity"
+            android:exported="true"
+            android:taskAffinity="com.aspiro.tidal.settings" />
 
         <!-- 1. Servicio Puente Principal -->
         <service

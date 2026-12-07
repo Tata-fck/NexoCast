@@ -28,6 +28,10 @@ class MediaInterceptorService : NotificationListenerService() {
     private lateinit var audioManager: AudioManager
     private var nativeSession: MediaSession? = null
     private var activeController: MediaController? = null
+        set(value) {
+            field = value
+            currentPlayer = value
+        }
 
     private var lastNotifiedTitle: String? = null
     private var lastNotifiedArtist: String? = null
@@ -40,6 +44,11 @@ class MediaInterceptorService : NotificationListenerService() {
         const val ACTION_PLAY_PAUSE = "com.proxy.music.ACTION_PLAY_PAUSE"
         const val ACTION_NEXT = "com.proxy.music.ACTION_NEXT"
         const val ACTION_PREV = "com.proxy.music.ACTION_PREV"
+
+        /** Reproductor que se está clonando; lo lee PlayerLauncherActivity al tocar la cápsula. */
+        @Volatile
+        var currentPlayer: MediaController? = null
+            private set
     }
 
     private val sessionsChangedListener = MediaSessionManager.OnActiveSessionsChangedListener { _ ->
@@ -396,6 +405,7 @@ class MediaInterceptorService : NotificationListenerService() {
             mediaSessionManager.removeOnActiveSessionsChangedListener(sessionsChangedListener)
         } catch (e: Exception) {}
         activeController?.unregisterCallback(externalCallback)
+        activeController = null
         nativeSession?.release()
         super.onDestroy()
     }
