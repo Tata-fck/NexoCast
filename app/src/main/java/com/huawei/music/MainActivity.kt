@@ -11,6 +11,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 
@@ -52,9 +53,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val prefs = getSharedPreferences(MediaInterceptorService.PREFS_NAME, MODE_PRIVATE)
+        val switchHideDuplicates = SwitchCompat(this).apply {
+            text = "3. Ocultar notificaciones de reproducción (deja solo el widget de Huawei)"
+            isChecked = prefs.getBoolean(
+                MediaInterceptorService.PREF_HIDE_DUPLICATES,
+                MediaInterceptorService.HIDE_DUPLICATES_DEFAULT
+            )
+            setPadding(0, 48, 0, 0)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean(MediaInterceptorService.PREF_HIDE_DUPLICATES, checked).apply()
+            }
+        }
+
         layout.addView(statusText)
         layout.addView(btnPermission)
         layout.addView(btnRebind)
+        layout.addView(switchHideDuplicates)
         setContentView(layout)
     }
 

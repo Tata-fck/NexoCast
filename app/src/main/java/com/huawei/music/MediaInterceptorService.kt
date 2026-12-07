@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.drawable.Icon
@@ -19,6 +20,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import android.util.Log
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 
@@ -49,18 +52,43 @@ class MediaInterceptorService : NotificationListenerService() {
         @Volatile
         var currentPlayer: MediaController? = null
             private set
+
+        const val PREFS_NAME = "nexocast_prefs"
+        const val PREF_HIDE_DUPLICATES = "hide_duplicate_notifications"
+        const val HIDE_DUPLICATES_DEFAULT = true
+
+        private const val TAG = "NexoCast"
+
+        /** El widget de música de Huawei: su notificación nunca se oculta. */
+        private const val HUAWEI_MEDIA_CONTROLLER = "com.huawei.mediacontroller"
+
+        /** Tiempo que se oculta cada notificación; si NexoCast deja de funcionar, reaparecen solas. */
+        private const val HIDE_DURATION_MS = 30 * 60 * 1000L
+
+        /** Volver a ocultar 1 s una notificación ya oculta la hace reaparecer casi de inmediato. */
+        private const val RESTORE_DURATION_MS = 1000L
+    }
+
+    private val prefs: SharedPreferences by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
+
+    // SharedPreferences solo guarda una referencia débil al listener: hay que conservarlo aquí.
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == PREF_HIDE_DUPLICATES) {
+            if (isHidingEnabled()) hideVisibleDuplicates() else restoreHiddenNotifications { true }
+        }
     }
 
     private val sessionsChangedListener = MediaSessionManager.OnActiveSessionsChangedListener { _ ->
         refreshActivePlayer()
     }
 
-    override fun onNotificationPosted(sbn: android.service.notification.StatusBarNotification?) {
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
         super.onNotificationPosted(sbn)
         refreshActivePlayer()
+        if (sbn != null && isHidingEnabled() && isDuplicate(sbn)) hide(sbn)
     }
 
-    override fun onNotificationRemoved(sbn: android.service.notification.StatusBarNotification?) {
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         super.onNotificationRemoved(sbn)
         refreshActivePlayer()
     }
@@ -80,7 +108,8 @@ class MediaInterceptorService : NotificationListenerService() {
     private fun getControllersFromNotifications(): List<MediaController> {
         val controllers = mutableListOf<MediaController>()
         try {
-            val sbnList = activeNotifications ?: return controllers
+            // Incluye las notificaciones ocultas: el reproductor sigue siendo detectable.
+            val sbnList = activeNotificationsOrEmpty() + snoozedNotificationsOrEmpty()
             for (sbn in sbnList) {
                 val extras = sbn.notification.extras
                 val token = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -180,10 +209,13 @@ class MediaInterceptorService : NotificationListenerService() {
             isActive = true
         }
 
+        prefs.registerOnSharedPreferenceChangeListener(prefsListener)
+
         val componentName = ComponentName(this, MediaInterceptorService::class.java)
         try {
             mediaSessionManager.addOnActiveSessionsChangedListener(sessionsChangedListener, componentName)
             refreshActivePlayer()
+            hideVisibleDuplicates()
         } catch (e: SecurityException) {
             e.printStackTrace()
         }
@@ -213,9 +245,13 @@ class MediaInterceptorService : NotificationListenerService() {
         val target = candidates.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
             ?: candidates.firstOrNull()
 
+        val previousPackage = activeController?.packageName
+
         if (target == null) {
             activeController?.unregisterCallback(externalCallback)
             activeController = null
+            // El widget ya no muestra nada: devolver las notificaciones de los reproductores.
+            if (previousPackage != null) restoreHiddenNotifications { !isOwnNotification(it) }
             return
         }
 
@@ -224,6 +260,7 @@ class MediaInterceptorService : NotificationListenerService() {
         activeController?.unregisterCallback(externalCallback)
         activeController = target
         target.registerCallback(externalCallback)
+        hideVisibleDuplicates()
 
         val launchIntent = packageManager.getLaunchIntentForPackage(target.packageName)
             ?: Intent(this, MainActivity::class.java)
@@ -378,6 +415,61 @@ class MediaInterceptorService : NotificationListenerService() {
         }
     }
 
+    private fun isHidingEnabled() = prefs.getBoolean(PREF_HIDE_DUPLICATES, HIDE_DUPLICATES_DEFAULT)
+
+    private fun isOwnNotification(sbn: StatusBarNotification) =
+        sbn.packageName == packageName && sbn.id == NOTIFICATION_ID
+
+    private fun isMediaNotification(sbn: StatusBarNotification): Boolean {
+        val extras = sbn.notification.extras
+        val template = extras.getString(Notification.EXTRA_TEMPLATE).orEmpty()
+        return extras.containsKey(Notification.EXTRA_MEDIA_SESSION) || template.contains("MediaStyle")
+    }
+
+    /**
+     * Notificaciones que sobran junto al widget de Huawei: la propia de NexoCast y, mientras
+     * NexoCast tenga un reproductor que mostrar, las de reproducción de todos los reproductores
+     * (no sus descargas ni otras).
+     */
+    private fun isDuplicate(sbn: StatusBarNotification): Boolean =
+        isOwnNotification(sbn) ||
+            (activeController != null &&
+                sbn.packageName != HUAWEI_MEDIA_CONTROLLER &&
+                isMediaNotification(sbn))
+
+    /** Oculta la notificación con snooze, igual que HwCTS; reaparece sola al terminar el plazo. */
+    private fun hide(sbn: StatusBarNotification) {
+        try {
+            snoozeNotification(sbn.key, HIDE_DURATION_MS)
+        } catch (e: Exception) {
+            Log.w(TAG, "No se pudo ocultar ${sbn.key}", e)
+        }
+    }
+
+    private fun hideVisibleDuplicates() {
+        if (!isHidingEnabled()) return
+        activeNotificationsOrEmpty().filter { isDuplicate(it) }.forEach { hide(it) }
+    }
+
+    /** Hace reaparecer las notificaciones que NexoCast ocultó y que cumplen [predicate]. */
+    private fun restoreHiddenNotifications(predicate: (StatusBarNotification) -> Boolean) {
+        for (sbn in snoozedNotificationsOrEmpty()) {
+            if ((isOwnNotification(sbn) || isMediaNotification(sbn)) && predicate(sbn)) {
+                try {
+                    snoozeNotification(sbn.key, RESTORE_DURATION_MS)
+                } catch (e: Exception) {
+                    Log.w(TAG, "No se pudo restaurar ${sbn.key}", e)
+                }
+            }
+        }
+    }
+
+    private fun activeNotificationsOrEmpty(): List<StatusBarNotification> =
+        try { activeNotifications?.toList() ?: emptyList() } catch (e: Exception) { emptyList() }
+
+    private fun snoozedNotificationsOrEmpty(): List<StatusBarNotification> =
+        try { snoozedNotifications?.toList() ?: emptyList() } catch (e: Exception) { emptyList() }
+
     private fun buildServiceActionIntent(action: String, requestCode: Int): PendingIntent {
         val intent = Intent(this, MediaInterceptorService::class.java).apply {
             this.action = action
@@ -401,6 +493,7 @@ class MediaInterceptorService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
         try {
             mediaSessionManager.removeOnActiveSessionsChangedListener(sessionsChangedListener)
         } catch (e: Exception) {}
